@@ -17,7 +17,11 @@
 #ifndef UPDATE_ENGINE_PAYLOAD_CONSUMER_POSTINSTALL_RUNNER_ACTION_H_
 #define UPDATE_ENGINE_PAYLOAD_CONSUMER_POSTINSTALL_RUNNER_ACTION_H_
 
+#include <condition_variable>
+#include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,6 +63,15 @@ class PostinstallRunnerAction : public InstallPlanAction {
   };
 
   void set_delegate(DelegateInterface* delegate) { delegate_ = delegate; }
+
+  using AddonRestore =
+      std::function<bool(const InstallPlan&, const std::function<bool()>&)>;
+  void SetAddonRestore(AddonRestore restore) {
+    restore_addons_ = std::move(restore);
+  }
+
+  // An accepted cancellation completes on the message loop after cleanup.
+  bool CancelAddonRestore();
 
   // Debugging/logging
   static std::string StaticType() { return "PostinstallRunnerAction"; }
@@ -102,6 +115,22 @@ class PostinstallRunnerAction : public InstallPlanAction {
   // Complete the Action with the passed |error_code| and mark the new slot as
   // ready. Called when the post-install script was run for all the partitions.
   void CompletePostinstall(ErrorCode error_code);
+
+  void PollAddonRestore();
+  void StopAddonRestore();
+  bool WaitForAddonRestore();
+  void SetAddonRestorePaused(bool paused);
+  void CancelAddonWorker();
+
+  // The message loop owns the action and the future. The worker only reads
+  // these flags under the mutex at file and snapshot boundaries.
+  std::mutex restore_mutex_;
+  std::condition_variable restore_cv_;
+  bool restore_paused_{false};
+  bool restore_cancelled_{false};
+  AddonRestore restore_addons_;
+  std::future<bool> restore_result_;
+  brillo::MessageLoop::TaskId restore_poll_{brillo::MessageLoop::kTaskIdNull};
 
   // The path where the filesystem will be mounted during post-install.
   std::string fs_mount_dir_;

@@ -20,6 +20,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <future>
 #include <memory>
 #include <string>
 #include <utility>
@@ -115,6 +117,59 @@ class PostinstallRunnerActionTest : public ::testing::Test {
         .WillByDefault(Return(true));
     ON_CALL(*mock_dynamic_control_, GetVirtualAbFeatureFlag())
         .WillByDefault(Return(FeatureFlag(FeatureFlag::Value::LAUNCH)));
+  }
+
+  // Hold the last chunk until Pause has reached the action. Drive the poll
+  // directly so these races do not depend on the timer or host speed.
+  void CheckPausedRestore(bool cancel, bool finished) {
+    std::promise<void> release;
+    auto gate = release.get_future();
+    ActionProcessor processor;
+    InstallPlan plan;
+    plan.source_slot = fake_boot_control_.GetCurrentSlot();
+    plan.target_slot = 1;
+    auto feeder = std::make_unique<ObjectFeederAction<InstallPlan>>();
+    feeder->set_obj(plan);
+    auto runner = std::make_unique<PostinstallRunnerAction>(&fake_boot_control_,
+                                                            &fake_hardware_);
+    auto* action = runner.get();
+    action->SetAddonRestore(
+        [&](const InstallPlan&, const std::function<bool()>& check) {
+          gate.wait();
+          return finished || check();
+        });
+    BondActions(feeder.get(), action);
+    processor.EnqueueAction(std::move(feeder));
+    processor.EnqueueAction(std::move(runner));
+
+    EXPECT_CALL(*mock_dynamic_control_, FinishUpdate(_)).Times(0);
+    processor.StartProcessing();
+    processor.SuspendProcessing();
+    release.set_value();
+    ASSERT_EQ(processor.current_action(), action);
+    ASSERT_TRUE(action->restore_result_.valid());
+    const auto timeout = std::chrono::seconds(5);
+    if (finished) {
+      ASSERT_EQ(action->restore_result_.wait_for(timeout),
+                std::future_status::ready);
+    }
+    loop_.CancelTask(action->restore_poll_);
+    action->PollAddonRestore();
+    ASSERT_EQ(processor.current_action(), action);
+    ASSERT_EQ(action->restore_poll_, MessageLoop::kTaskIdNull);
+    if (cancel) {
+      ASSERT_TRUE(action->CancelAddonRestore());
+    } else {
+      EXPECT_CALL(*mock_dynamic_control_, FinishUpdate(_)).Times(1);
+      processor.ResumeProcessing();
+    }
+    if (processor.current_action() == action) {
+      ASSERT_EQ(action->restore_result_.wait_for(timeout),
+                std::future_status::ready);
+      loop_.CancelTask(action->restore_poll_);
+      action->PollAddonRestore();
+    }
+    EXPECT_FALSE(processor.IsRunning());
   }
 
   // Setup an action processor and run the PostinstallRunnerAction with a single
@@ -259,6 +314,22 @@ void PostinstallRunnerActionTest::RunPostinstallActionWithInstallPlan(
     // Validation check that the code was set when the processor finishes.
     EXPECT_TRUE(processor_delegate_.code_set_);
   }
+}
+
+TEST_F(PostinstallRunnerActionTest, ResumePausedAddonCopy) {
+  CheckPausedRestore(false, false);
+}
+
+TEST_F(PostinstallRunnerActionTest, ResumeCompletedAddonCopy) {
+  CheckPausedRestore(false, true);
+}
+
+TEST_F(PostinstallRunnerActionTest, CancelPausedAddonCopy) {
+  CheckPausedRestore(true, false);
+}
+
+TEST_F(PostinstallRunnerActionTest, CancelCompletedAddonCopyBeforeActivation) {
+  CheckPausedRestore(true, true);
 }
 
 TEST_F(PostinstallRunnerActionTest, ProcessProgressLineTest) {

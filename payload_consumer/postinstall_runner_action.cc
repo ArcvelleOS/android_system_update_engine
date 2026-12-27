@@ -27,6 +27,7 @@
 #include <fstream>
 #include <string>
 
+#include <base/bind.h>
 #include <base/files/file_path.h>
 #include <base/files/file_util.h>
 #include <base/logging.h>
@@ -438,6 +439,7 @@ void PostinstallRunnerAction::CompletePartitionPostinstall(
 }
 
 PostinstallRunnerAction::~PostinstallRunnerAction() {
+  StopAddonRestore();
   if (!install_plan_.partitions.empty()) {
     auto dynamic_control = boot_control_->GetDynamicPartitionControl();
     CHECK(dynamic_control);
@@ -446,7 +448,91 @@ PostinstallRunnerAction::~PostinstallRunnerAction() {
   }
 }
 
+bool PostinstallRunnerAction::WaitForAddonRestore() {
+  std::unique_lock<std::mutex> lock(restore_mutex_);
+  restore_cv_.wait(lock,
+                   [this] { return !restore_paused_ || restore_cancelled_; });
+  return !restore_cancelled_;
+}
+
+void PostinstallRunnerAction::SetAddonRestorePaused(bool paused) {
+  {
+    std::lock_guard<std::mutex> lock(restore_mutex_);
+    restore_paused_ = paused;
+  }
+  if (!paused)
+    restore_cv_.notify_all();
+}
+
+void PostinstallRunnerAction::CancelAddonWorker() {
+  {
+    std::lock_guard<std::mutex> lock(restore_mutex_);
+    restore_cancelled_ = true;
+  }
+  restore_cv_.notify_all();
+}
+
+bool PostinstallRunnerAction::CancelAddonRestore() {
+  if (!restore_result_.valid())
+    return false;
+  CancelAddonWorker();
+  // A paused worker may have no poll scheduled. Never block Binder on I/O.
+  if (restore_poll_ == brillo::MessageLoop::kTaskIdNull)
+    PollAddonRestore();
+  return true;
+}
+
+// Destruction must never leave a worker accessing unmapped partitions.
+void PostinstallRunnerAction::StopAddonRestore() {
+  if (restore_poll_ != brillo::MessageLoop::kTaskIdNull) {
+    brillo::MessageLoop::current()->CancelTask(restore_poll_);
+    restore_poll_ = brillo::MessageLoop::kTaskIdNull;
+  }
+  if (restore_result_.valid()) {
+    CancelAddonWorker();
+    restore_result_.wait();
+  }
+}
+
+void PostinstallRunnerAction::PollAddonRestore() {
+  restore_poll_ = brillo::MessageLoop::kTaskIdNull;
+  // A result can arrive just before Pause. Defer slot activation until Resume.
+  if (restore_paused_ && !restore_cancelled_)
+    return;
+  if (restore_result_.wait_for(std::chrono::seconds(0)) ==
+      std::future_status::ready) {
+    const bool restored = restore_result_.get();
+    if (restore_cancelled_)
+      return processor_->StopProcessing();
+    return CompletePostinstall(restored ? ErrorCode::kSuccess
+                                        : ErrorCode::kPostinstallRunnerError);
+  }
+  restore_poll_ = brillo::MessageLoop::current()->PostDelayedTask(
+      FROM_HERE,
+      base::Bind(&PostinstallRunnerAction::PollAddonRestore, base::Unretained(this)),
+      base::TimeDelta::FromMilliseconds(100));
+  if (restore_poll_ == brillo::MessageLoop::kTaskIdNull) {
+    if (restore_cancelled_)
+      return processor_->StopProcessing();
+    StopAddonRestore();
+    CompletePostinstall(ErrorCode::kPostinstallRunnerError);
+  }
+}
+
 void PostinstallRunnerAction::CompletePostinstall(ErrorCode error_code) {
+  if (error_code == ErrorCode::kSuccess && restore_addons_) {
+    if (boot_control_->GetCurrentSlot() != install_plan_.source_slot ||
+        boot_control_->GetDynamicPartitionControl()->UpdateUsesSnapshotCompression()) {
+      error_code = ErrorCode::kPostinstallRunnerError;
+    } else {
+      restore_result_ = std::async(std::launch::async,
+                                   std::exchange(restore_addons_, nullptr),
+                                   install_plan_,
+                                   [this] { return WaitForAddonRestore(); });
+      return PollAddonRestore();
+    }
+  }
+
   // We only attempt to mark the new slot as active if all the postinstall
   // steps succeeded.
   DEFER {
@@ -485,6 +571,8 @@ void PostinstallRunnerAction::CompletePostinstall(ErrorCode error_code) {
 }
 
 void PostinstallRunnerAction::SuspendAction() {
+  if (restore_addons_ || restore_result_.valid())
+    SetAddonRestorePaused(true);
   if (!current_command_)
     return;
   if (kill(current_command_, SIGSTOP) != 0) {
@@ -495,6 +583,11 @@ void PostinstallRunnerAction::SuspendAction() {
 }
 
 void PostinstallRunnerAction::ResumeAction() {
+  if (restore_addons_ || restore_result_.valid())
+    SetAddonRestorePaused(false);
+  if (restore_result_.valid() &&
+      restore_poll_ == brillo::MessageLoop::kTaskIdNull)
+    return PollAddonRestore();
   if (!current_command_)
     return;
   if (kill(current_command_, SIGCONT) != 0) {
@@ -505,6 +598,7 @@ void PostinstallRunnerAction::ResumeAction() {
 }
 
 void PostinstallRunnerAction::TerminateProcessing() {
+  StopAddonRestore();
   if (!current_command_)
     return;
   // Calling KillExec() will discard the callback we registered and therefore

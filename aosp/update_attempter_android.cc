@@ -68,6 +68,7 @@
 #ifndef _UE_SIDELOAD
 // Do not include support for external HTTP(s) urls when building
 // update_engine_sideload.
+#include "update_engine/aosp/ota_addons.h"
 #include "update_engine/libcurl_http_fetcher.h"
 #endif
 
@@ -426,7 +427,7 @@ bool UpdateAttempterAndroid::ApplyPayload(
     install_plan_.batched_writes = true;
   }
 
-  BuildUpdateActions(fetcher);
+  BuildUpdateActions(fetcher, headers["ARCVELLE_ADDONS"]);
 
   SetStatusAndNotify(UpdateStatus::UPDATE_AVAILABLE);
 
@@ -504,6 +505,10 @@ bool UpdateAttempterAndroid::CancelUpdate(Error* error) {
   if (!processor_->IsRunning())
     return LogAndSetGenericError(
         error, __LINE__, __FILE__, "No ongoing update to cancel.");
+  if (action && action->Type() == PostinstallRunnerAction::StaticType() &&
+      static_cast<PostinstallRunnerAction*>(action)->CancelAddonRestore()) {
+    return true;
+  }
   processor_->StopProcessing();
   return true;
 }
@@ -992,7 +997,8 @@ void UpdateAttempterAndroid::SetStatusAndNotify(UpdateStatus status) {
   last_notify_time_ = TimeTicks::Now();
 }
 
-void UpdateAttempterAndroid::BuildUpdateActions(HttpFetcher* fetcher) {
+void UpdateAttempterAndroid::BuildUpdateActions(
+    HttpFetcher* fetcher, const std::string& add_on_apks) {
   CHECK(!processor_->IsRunning());
 
   // Actions:
@@ -1017,6 +1023,15 @@ void UpdateAttempterAndroid::BuildUpdateActions(HttpFetcher* fetcher) {
       std::make_unique<PostinstallRunnerAction>(boot_control_, hardware_);
   filesystem_verifier_action->set_delegate(this);
   postinstall_runner_action->set_delegate(this);
+#ifndef _UE_SIDELOAD
+  if (!add_on_apks.empty()) {
+    postinstall_runner_action->SetAddonRestore(
+        [add_on_apks](const InstallPlan& plan,
+                      const addons::Checkpoint& check) {
+          return addons::RestoreAfterVerification(plan, add_on_apks, check);
+        });
+  }
+#endif
 
   // Bond them together. We have to use the leaf-types when calling
   // BondActions().

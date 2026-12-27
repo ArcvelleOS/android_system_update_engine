@@ -174,7 +174,7 @@ class UpdateAttempterAndroid final
   // Helper method to construct the sequence of actions to be performed for
   // applying an update using a given HttpFetcher. The ownership of |fetcher| is
   // passed to this function.
-  void BuildUpdateActions(HttpFetcher* fetcher);
+  void BuildUpdateActions(HttpFetcher* fetcher, const std::string& add_on_apks);
 
   // Writes to the processing completed marker. Does nothing if
   // |update_completed_marker_| is empty.
