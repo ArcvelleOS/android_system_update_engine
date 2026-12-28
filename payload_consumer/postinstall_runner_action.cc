@@ -521,8 +521,7 @@ void PostinstallRunnerAction::PollAddonRestore() {
 
 void PostinstallRunnerAction::CompletePostinstall(ErrorCode error_code) {
   if (error_code == ErrorCode::kSuccess && restore_addons_) {
-    if (boot_control_->GetCurrentSlot() != install_plan_.source_slot ||
-        boot_control_->GetDynamicPartitionControl()->UpdateUsesSnapshotCompression()) {
+    if (boot_control_->GetCurrentSlot() != install_plan_.source_slot) {
       error_code = ErrorCode::kPostinstallRunnerError;
     } else {
       restore_result_ = std::async(std::launch::async,

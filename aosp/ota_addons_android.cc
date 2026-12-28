@@ -13,6 +13,9 @@
 #include <base/logging.h>
 #include <libavb/libavb.h>
 
+#include "update_engine/aosp/ota_addon_snapshots.h"
+#include "update_engine/common/constants.h"
+#include "update_engine/common/dynamic_partition_control_interface.h"
 #include "update_engine/common/utils.h"
 #include "update_engine/payload_consumer/install_plan.h"
 
@@ -38,6 +41,7 @@ bool SupportsAddons(const std::string& vbmeta) {
 
 bool RestoreAfterVerification(const InstallPlan& plan,
                               const std::string& required,
+                              DynamicPartitionControlInterface* control,
                               const Checkpoint& check) {
   if (!check())
     return false;
@@ -56,6 +60,8 @@ bool RestoreAfterVerification(const InstallPlan& plan,
     return false;
   }
 
+  const bool vabc = control->UpdateUsesSnapshotCompression();
+  std::map<std::string, SnapshotTarget> snapshots;
   std::map<std::string, std::string> targets;
   bool supported = false;
   std::set<dev_t> devices;
@@ -63,17 +69,28 @@ bool RestoreAfterVerification(const InstallPlan& plan,
     if (part.name != "system" && part.name != "system_ext" &&
         part.name != "product" && part.name != "vbmeta")
       continue;
-    if (part.target_hash.size() != 32 || part.target_path.empty() ||
-        part.target_path != part.readonly_target_path)
+    const auto& path = part.readonly_target_path;
+    if (part.target_hash.size() != 32 || path.empty())
       return false;
+    if (vabc && part.name != "vbmeta") {
+      if (!part.target_path.empty() ||
+          !control->IsDynamicPartition(part.name, plan.target_slot) ||
+          path != "/dev/block/mapper/" + part.name +
+                      (plan.target_slot == 0 ? "_a" : "_b"))
+        return false;
+      snapshots.emplace(
+          part.name, SnapshotTarget{path, part.target_size, part.target_hash});
+    } else if (part.target_path != path) {
+      return false;
+    }
     if (part.name == "vbmeta") {
       supported = SupportsAddons(part.target_path);
       continue;
     }
     struct stat target{};
-    if (stat(part.target_path.c_str(), &target) || !S_ISBLK(target.st_mode) ||
+    if (stat(path.c_str(), &target) || !S_ISBLK(target.st_mode) ||
         !devices.insert(target.st_rdev).second ||
-        !targets.emplace(part.name, part.target_path).second)
+        !targets.emplace(part.name, path).second)
       return false;
   }
   if (!supported || targets.size() != 3)
@@ -82,6 +99,29 @@ bool RestoreAfterVerification(const InstallPlan& plan,
     struct stat live{};
     if (stat(("/" + part).c_str(), &live) || devices.count(live.st_dev))
       return false;
+  }
+
+  if (vabc) {
+    return snapshots.size() == 3 &&
+           RestoreSnapshots(
+               snapshots,
+               "/data/misc/update_engine",
+               [&](const auto& images, const StageImage& stage) {
+                 return Restore("",
+                                images,
+                                required,
+                                GetProperty("ro.aospa.device", ""),
+                                GetProperty("ro.build.version.sdk", ""),
+                                stage,
+                                check);
+               },
+               [control](const auto& name) {
+                 return control->OpenCowWriter(
+                     name, std::nullopt, std::nullopt);
+               },
+               [control] { return control->MapAllPartitions(); },
+               kEndOfInstallLabel,
+               check);
   }
 
   // The verifier and postinstall leave target devices read-only. Only open
@@ -99,6 +139,7 @@ bool RestoreAfterVerification(const InstallPlan& plan,
                  required,
                  GetProperty("ro.aospa.device", ""),
                  GetProperty("ro.build.version.sdk", ""),
+                 {},
                  check);
   for (const auto& entry : targets) {
     if (!utils::SetBlockDeviceReadOnly(entry.second, true))

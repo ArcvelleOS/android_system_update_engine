@@ -46,7 +46,7 @@ struct File {
   string label;
   uint64_t size;
   bool nik_core = false;
-  bool keep_rom_config = false;
+  bool keep_rom_file = false;
 };
 
 bool Ends(const string& s, const string& suffix) {
@@ -365,8 +365,13 @@ bool Collect(const string& root,
           (record && file.size > kListLimit))
         return false;
       file.nik_core = !module.empty();
-      file.keep_rom_config = module == "GmsCore" && part == "product" &&
-                             path == "etc/sysconfig/contextual_search.xml";
+      // Both installers include a gesture-typing library also shipped by
+      // the ROM. Preserve the verified target's copy on each update.
+      file.keep_rom_file = part == "product" &&
+                           ((module == "GmsCore" &&
+                             path == "etc/sysconfig/contextual_search.xml") ||
+                            ((name == "30-gapps.sh" || nik_pin) &&
+                             path == "lib64/libjni_latinimegoogle.so"));
       size += file.size;
       (*inventory)[part][path] = file;
       any = true;
@@ -542,9 +547,9 @@ bool Apply(ext2_filsys fs,
       auto err =
           ext2fs_lookup(fs, dir, name.c_str(), name.size(), nullptr, &ino);
       if (!err) {
-        // Vanilla already declares Contextual Search. Keep its file on
-        // every update without allowing any other destination collision.
-        if (i + 1 == parts.size() && file.keep_rom_config) {
+        // Only keep known ROM files. Never follow a link or accept an
+        // empty placeholder instead of the expected file.
+        if (i + 1 == parts.size() && file.keep_rom_file) {
           struct ext2_inode node{};
           if (ext2fs_read_inode(fs, ino, &node) ||
               !LINUX_S_ISREG(node.i_mode) || !node.i_size)
@@ -583,11 +588,32 @@ bool Apply(ext2_filsys fs,
 }
 }  // namespace
 
+map<string, uint64_t> EstimateCowGrowth(const string& root,
+                                        const string& required) {
+  Inventory inventory;
+  bool legacy = false;
+  if (!Collect(root, required, &inventory, &legacy, [] { return true; }))
+    return {};
+
+  // Full v2 payloads already budget for the original compressed blocks.
+  // Allow uncompressible file data, COW headers and ext4 directory, inode
+  // and bitmap updates. Only partitions in the inventory need extra space.
+  map<string, uint64_t> growth;
+  for (const auto& [name, files] : inventory) {
+    uint64_t blocks = 0;
+    for (const auto& entry : files)
+      blocks += (entry.second.size + 4095) / 4096;
+    growth[name] = blocks * (4096 + 64) + files.size() * 65536 + (8 << 20);
+  }
+  return growth;
+}
+
 bool Restore(const string& root,
              const map<string, string>& targets,
              const string& required_apks,
              const string& device,
              const string& sdk,
+             const StageImage& stage,
              const Checkpoint& check) {
   Inventory inventory;
   bool check_legacy = false;
@@ -608,31 +634,37 @@ bool Restore(const string& root,
       auto it = targets.find(part);
       if (it == targets.end())
         return false;
-      ext2_filsys fs = nullptr;
-      if (ext2fs_open(it->second.c_str(),
-                      EXT2_FLAG_64BITS |
-                          (write ? EXT2_FLAG_RW | EXT2_FLAG_EXCLUSIVE : 0),
-                      0,
-                      0,
-                      unix_io_manager,
-                      &fs)) {
-        ADDON_ERROR("cannot open inactive " << part);
+      auto edit = [&](const string& path) {
+        ext2_filsys fs = nullptr;
+        if (ext2fs_open(path.c_str(),
+                        EXT2_FLAG_64BITS |
+                            (write ? EXT2_FLAG_RW | EXT2_FLAG_EXCLUSIVE : 0),
+                        0,
+                        0,
+                        unix_io_manager,
+                        &fs)) {
+          ADDON_ERROR("cannot open inactive " << part);
+          return false;
+        }
+        fs->umask = 0022;
+        ext2_ino_t start = EXT2_ROOT_INO;
+        bool ok = fs->super->s_state == EXT2_VALID_FS &&
+                  ext2fs_has_feature_extents(fs->super) &&
+                  !ext2fs_has_feature_journal_needs_recovery(fs->super) &&
+                  (part != "system" || CheckProduct(fs, &start, device, sdk)) &&
+                  (write || !check_legacy || NoLegacyGms(fs, start)) &&
+                  (!write || !ext2fs_read_bitmaps(fs)) &&
+                  Apply(fs, root + "/" + part, files, start, write, check);
+        if (ext2fs_close_free(&fs) || !ok) {
+          ADDON_ERROR((write ? "copy failed on " : "incompatible destination ")
+                      << part);
+          return false;
+        }
+        return true;
+      };
+      // Preflight all original targets first, even when only one changes.
+      if (!(write && stage ? stage(part, edit) : edit(it->second)))
         return false;
-      }
-      fs->umask = 0022;
-      ext2_ino_t start = EXT2_ROOT_INO;
-      bool ok = fs->super->s_state == EXT2_VALID_FS &&
-                ext2fs_has_feature_extents(fs->super) &&
-                !ext2fs_has_feature_journal_needs_recovery(fs->super) &&
-                (part != "system" || CheckProduct(fs, &start, device, sdk)) &&
-                (write || !check_legacy || NoLegacyGms(fs, start)) &&
-                (!write || !ext2fs_read_bitmaps(fs)) &&
-                Apply(fs, root + "/" + part, files, start, write, check);
-      if (ext2fs_close_free(&fs) || !ok) {
-        ADDON_ERROR((write ? "copy failed on " : "incompatible destination ")
-                    << part);
-        return false;
-      }
     }
   }
   return true;

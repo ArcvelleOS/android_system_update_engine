@@ -556,6 +556,7 @@ cc_defaults {
         "aosp/network_selector_android.cc",
         "aosp/ota_addons.cc",
         "aosp/ota_addons_android.cc",
+        "aosp/ota_addon_snapshots.cc",
         "aosp/update_attempter_android.cc",
         "certificate_checker.cc",
         "download_action.cc",

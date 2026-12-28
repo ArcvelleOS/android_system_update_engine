@@ -303,6 +303,16 @@ bool UpdateAttempterAndroid::ApplyPayload(
   install_plan_.payloads.push_back(payload);
 
   install_plan_.hash_checks_mandatory = hardware_->IsOfficialBuild();
+#ifndef _UE_SIDELOAD
+  if (!headers["ARCVELLE_ADDONS"].empty()) {
+    // A rebuilt COW no longer describes the payload's original operations.
+    // Never reuse such snapshots or a normal OTA's smaller reservation.
+    install_plan_.addon_cow_growth = [required = headers["ARCVELLE_ADDONS"]] {
+      return addons::EstimateCowGrowth("", required);
+    };
+    payload_id.clear();
+  }
+#endif
   install_plan_.is_resume = !payload_id.empty() &&
                             DeltaPerformer::CanResumeUpdate(prefs_, payload_id);
   if (!install_plan_.is_resume) {
@@ -1026,9 +1036,10 @@ void UpdateAttempterAndroid::BuildUpdateActions(
 #ifndef _UE_SIDELOAD
   if (!add_on_apks.empty()) {
     postinstall_runner_action->SetAddonRestore(
-        [add_on_apks](const InstallPlan& plan,
-                      const addons::Checkpoint& check) {
-          return addons::RestoreAfterVerification(plan, add_on_apks, check);
+        [add_on_apks, control = boot_control_->GetDynamicPartitionControl()](
+            const InstallPlan& plan, const addons::Checkpoint& check) {
+          return addons::RestoreAfterVerification(
+              plan, add_on_apks, control, check);
         });
   }
 #endif

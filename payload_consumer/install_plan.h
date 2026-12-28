@@ -17,6 +17,9 @@
 #ifndef UPDATE_ENGINE_PAYLOAD_CONSUMER_INSTALL_PLAN_H_
 #define UPDATE_ENGINE_PAYLOAD_CONSUMER_INSTALL_PLAN_H_
 
+#include <functional>
+#include <map>
+
 #include <android-base/macros.h>
 #include <brillo/secure_blob.h>
 
@@ -70,6 +73,8 @@ struct InstallPlan {
       ErrorCode* error);
 
   bool is_resume{false};
+  // Defer reading the installed add-on inventory until the payload is valid.
+  std::function<std::map<std::string, uint64_t>()> addon_cow_growth;
   bool vabc_none{false};
   bool disable_vabc{false};
   std::string download_url;  // url to download from

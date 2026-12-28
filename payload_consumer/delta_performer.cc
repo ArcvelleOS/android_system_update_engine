@@ -699,6 +699,47 @@ bool DeltaPerformer::ParseManifest(const char** c_bytes,
                 << " is " << partition.estimate_cow_size();
     }
   }
+  if (install_plan_->addon_cow_growth &&
+      manifest_.dynamic_partition_metadata().vabc_enabled()) {
+    const auto& metadata = manifest_.dynamic_partition_metadata();
+    if (payload_->type != InstallPayloadType::kFull ||
+        install_plan_->disable_vabc || !metadata.snapshot_enabled() ||
+        metadata.cow_version() != 2 || block_size_ != 4096) {
+      LOG(ERROR) << "Unsupported snapshot layout for vanilla add-ons";
+      *error = ErrorCode::kDownloadManifestParseError;
+      return false;
+    }
+    auto growth = install_plan_->addon_cow_growth();
+    if (growth.empty()) {
+      LOG(ERROR) << "Cannot size the installed add-on inventory";
+      *error = ErrorCode::kPostinstallRunnerError;
+      return false;
+    }
+    for (auto& part : *manifest_.mutable_partitions()) {
+      auto it = growth.find(part.partition_name());
+      if (it == growth.end())
+        continue;
+      const uint64_t size = part.new_partition_info().size();
+      if (!size || size > (16ULL << 30) || size % block_size_ ||
+          !part.has_estimate_cow_size()) {
+        *error = ErrorCode::kDownloadManifestParseError;
+        return false;
+      }
+      // Keep the payload generator's estimate for unchanged blocks. Cap
+      // any increase at the cost of the complete uncompressed image.
+      const uint64_t limit = size + size / block_size_ * 64 + (2 << 20);
+      const uint64_t original = part.estimate_cow_size();
+      if (original < limit)
+        part.set_estimate_cow_size(original +
+                                   std::min(it->second, limit - original));
+      growth.erase(it);
+    }
+    if (!growth.empty()) {
+      LOG(ERROR) << "Missing OTA partition for installed add-ons";
+      *error = ErrorCode::kDownloadManifestParseError;
+      return false;
+    }
+  }
   if (install_plan_->disable_vabc) {
     manifest_.mutable_dynamic_partition_metadata()->set_vabc_enabled(false);
   }
